@@ -1,0 +1,7 @@
+{
+  "watch": ["src", ".env"],
+  "ext": "ts,tsx,json",
+  "ignore": ["dist", "src/**/*.spec.ts"],
+  "exec": "tsx src/server.ts",
+  "env": { "NODE_ENV": "development" }
+}

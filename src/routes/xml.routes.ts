@@ -15,6 +15,8 @@ import {
     getSchema,
     getRecords,
     updateRecords,
+    listFiles,
+    listServiceTypes,
 } from "../controllers/xml.controller";
 
 const upload = multer({
@@ -38,5 +40,9 @@ router.get("/:fileId/json", getJson);
 router.get("/:fileId/users", getUsers);
 router.get("/:fileId/schema", getSchema);
 router.get("/:fileId/records", getRecords);
+
+router.get("/services", listServiceTypes);      
+router.get("/service-types", listServiceTypes);  
+router.get("/files", listFiles);
 
 export default router;

@@ -7,9 +7,13 @@ import {
     detectFormat,
     countUsers,
     NormalizedUser,
+    normalizeUsers,
 } from "../utils/schema";
 import { saveXmlVersion } from "../services/xml.service";
 import { z } from "zod";
+
+/** ---- ServiceType validation ---- */
+const ServiceTypeSchema = z.enum(["LTCBANKING", "REFILL", "LUCKYDRAW"]);
 
 /** ใช้ภายใน: ดึงเวอร์ชันล่าสุดหรือที่ระบุ */
 async function getVersion(fileId: string, version?: number) {
@@ -18,12 +22,32 @@ async function getVersion(fileId: string, version?: number) {
         : prisma.xmlVersion.findFirst({ where: { xmlFileId: fileId }, orderBy: { versionNo: "desc" } });
 }
 
-/** ---------- 1) อัปโหลด XML สร้างเวอร์ชันใหม่ ---------- */
+/** canonicalize users for stable diff (skip undefined, stringify, sort keys) */
+function canonRow(u: Record<string, any>) {
+    const out: Record<string, string> = {};
+    Object.keys(u)
+        .sort()
+        .forEach((k) => {
+            const v = (u as any)[k];
+            if (v !== undefined) out[k] = String(v ?? "");
+        });
+    return out;
+}
+function canonUsers(list: ReadonlyArray<Record<string, any>>) {
+    return list.map(canonRow);
+}
+
+/** ---------- 1) อัปโหลด XML สร้างเวอร์ชันใหม่ (ถ้าไฟล์เหมือนเดิม saveXmlVersion จะ skip) ---------- */
 export const uploadXml: RequestHandler = async (req, res) => {
     const f = req.file;
-    const serviceType = String(req.body?.serviceType || "").trim();
     if (!f) return res.status(400).json({ ok: false, message: "no file" });
-    if (!serviceType) return res.status(400).json({ ok: false, message: "serviceType required" });
+
+    let serviceType: z.infer<typeof ServiceTypeSchema>;
+    try {
+        serviceType = ServiceTypeSchema.parse(String(req.body?.serviceType || "").trim());
+    } catch {
+        return res.status(400).json({ ok: false, message: "invalid serviceType" });
+    }
 
     const rawXml = f.buffer.toString("utf8");
     const userId = (req.headers["x-user-id"] as string) || (req as any).user?.id || "anonymous";
@@ -38,7 +62,7 @@ export const uploadXml: RequestHandler = async (req, res) => {
         size: f.size,
     });
 
-    // หมายเหตุ: หากภายใน saveXmlVersion มีการนับ userCount อยู่แล้วก็ใช้ค่าเดิมได้
+    // ถ้าไฟล์เดิมจริง ๆ saveXmlVersion จะคืนเวอร์ชันเดิมกลับมา
     res.json({ ok: true, fileId: file.id, version: version.versionNo, userCount: version.userCount });
 };
 
@@ -74,23 +98,21 @@ export const getJson: RequestHandler = async (req, res) => {
     res.json({ fileId, version: v.versionNo, data: v.jsonData });
 };
 
-/** ---------- schema สำหรับ updateUsers (ยืดหยุ่นชนิดข้อมูล) ---------- */
+/** ---------- schema สำหรับ updateUsers ---------- */
 const UpdateUsersSchema = z.object({
     baseVersion: z.coerce.number().int().nonnegative(),
     users: z
         .array(
             z
                 .object({
-                    // id รับทั้งเลข/สตริง → บังคับเป็นสตริง
                     id: z.coerce.string().min(1, "user.id is required"),
                 })
-                // คอลัมน์อื่น ๆ: รับ string | number | boolean | null
                 .catchall(z.union([z.string(), z.number(), z.boolean(), z.null()]).optional())
         )
         .min(1, "users must contain at least 1 row"),
 });
 
-/** ---------- 6) อัปเดตตารางผู้ใช้ -> สร้างเวอร์ชันใหม่ ---------- */
+/** ---------- 6) อัปเดตตารางผู้ใช้ -> สร้างเวอร์ชันใหม่ (เฉพาะเมื่อเปลี่ยนจริง) ---------- */
 export const updateUsers: RequestHandler = async (req, res) => {
     const fileId = req.params.fileId;
     console.log(
@@ -106,7 +128,7 @@ export const updateUsers: RequestHandler = async (req, res) => {
     }
     const { baseVersion, users } = parsed.data;
 
-    // 2) map → NormalizedUser[] (ทุกค่าเป็น string|undefined)
+    // 2) to NormalizedUser[]
     const normalizedUsers: NormalizedUser[] = users.map((u) => {
         const out: Record<string, string | undefined> = {};
         for (const [k, v] of Object.entries(u)) out[k] = v == null ? undefined : String(v);
@@ -114,7 +136,7 @@ export const updateUsers: RequestHandler = async (req, res) => {
         return out as NormalizedUser;
     });
 
-    // 3) โหลด base JSON (fallback parse rawXml หาก jsonData ว่าง)
+    // 3) load base JSON
     const cur = await getVersion(fileId, baseVersion);
     if (!cur) return res.status(404).json({ error: "base version not found" });
 
@@ -131,14 +153,14 @@ export const updateUsers: RequestHandler = async (req, res) => {
         }
     }
 
-    // อ่าน config ของไฟล์ (สำหรับ dynamic mapping)
+    // 3.1) read config
     const xmlFile = await prisma.xmlFile.findUnique({ where: { id: fileId } });
     const config = (xmlFile?.config as any) ?? null;
 
-    const ru = (baseJson && typeof baseJson === "object") ? (baseJson.root || baseJson.Root) : undefined;
+    const ru = baseJson && typeof baseJson === "object" ? (baseJson.root || baseJson.Root) : undefined;
     console.log("[XML] root keys =", ru ? Object.keys(ru) : "(no root)");
 
-    // 4) detect + apply (ส่ง config เข้าไปเสมอ)
+    // 4) detect format
     const format = detectFormat(baseJson, { config });
     if (format === "UNKNOWN") {
         const keys = baseJson && typeof baseJson === "object" ? Object.keys(baseJson) : [];
@@ -146,6 +168,26 @@ export const updateUsers: RequestHandler = async (req, res) => {
         return res.status(400).json({ error: "unknown format", topKeys: keys.slice(0, 10) });
     }
 
+    // 4.1) no-op check (compare normalized)
+    try {
+        const baseNorm = normalizeUsers(baseJson, { config }).users;
+        const noChange =
+            JSON.stringify(canonUsers(baseNorm)) === JSON.stringify(canonUsers(normalizedUsers));
+        if (noChange) {
+            console.log("[XML] no-op update: skip version bump");
+            return res.json({
+                ok: true,
+                unchanged: true,
+                fileId,
+                version: cur.versionNo,
+                userCount: cur.userCount,
+            });
+        }
+    } catch (e) {
+        console.warn("[XML] normalize compare failed, continue to apply:", (e as Error)?.message);
+    }
+
+    // 5) apply
     let newJson: any;
     try {
         newJson = applyNormalizedUsers(baseJson, format, normalizedUsers, { config });
@@ -154,7 +196,7 @@ export const updateUsers: RequestHandler = async (req, res) => {
         return res.status(500).json({ error: e?.message || "apply users failed" });
     }
 
-    // 5) save version (นับด้วย config)
+    // 6) save version
     const userCount = countUsers(newJson, { config });
     const last = await prisma.xmlVersion.findFirst({
         where: { xmlFileId: fileId },
@@ -199,7 +241,9 @@ export const updateConfig: RequestHandler = async (req, res) => {
 
     let mapping: any = null;
     if (typeof rawMapping === "string" && rawMapping.trim()) {
-        try { mapping = JSON.parse(rawMapping); } catch { }
+        try {
+            mapping = JSON.parse(rawMapping);
+        } catch { }
     } else if (rawMapping && typeof rawMapping === "object") {
         mapping = rawMapping;
     }
@@ -231,7 +275,6 @@ export const getUsers: RequestHandler = async (req, res) => {
     const v = await getVersion(fileId, version);
     if (!v) return res.status(404).json({ message: "not found" });
 
-    // ตาราง normalized เก็บใน DocRow ตาม schema ที่เคย build แล้ว
     const schema = await prisma.docSchema.findUnique({ where: { versionId: v.id } });
     const filterKey = (schema?.filterKey as string) || "id";
 
@@ -294,13 +337,16 @@ export const getRecords: RequestHandler = async (req, res) => {
     let where = `WHERE "versionId" = $1`;
 
     if (userId) {
-        params.push(filterKey); params.push(userId);
+        params.push(filterKey);
+        params.push(userId);
         where += ` AND jsonb_extract_path_text(data, $${params.length - 1}) = $${params.length}`;
     } else if (field && equals) {
-        params.push(field); params.push(equals);
+        params.push(field);
+        params.push(equals);
         where += ` AND jsonb_extract_path_text(data, $${params.length - 1}) = $${params.length}`;
     } else if (field && contains) {
-        params.push(field); params.push(`%${contains}%`);
+        params.push(field);
+        params.push(`%${contains}%`);
         where += ` AND jsonb_extract_path_text(data, $${params.length - 1}) ILIKE $${params.length}`;
     }
 
@@ -332,4 +378,55 @@ export const updateRecords: RequestHandler = async (req, res) => {
         });
     }
     res.json({ ok: true, updated: updates.length });
+};
+
+/** ---------- 12) ดึงรายการ Service Types ---------- */
+export const listServiceTypes: RequestHandler = async (_req, res) => {
+    const rows = await prisma.xmlFile.findMany({
+        distinct: ["serviceType"],
+        select: { serviceType: true },
+        orderBy: { serviceType: "asc" },
+    });
+    res.json(rows.map((r) => r.serviceType).filter(Boolean));
+};
+
+/** ---------- 13) ดึงรายการไฟล์ตาม serviceType (หรือทั้งหมด) ---------- */
+// controllers/xml.controller.ts
+export const listFiles: RequestHandler = async (req, res) => {
+    const stRaw = (req.query.serviceType as string | undefined)?.trim();
+
+    const files = await prisma.xmlFile.findMany({
+        where: stRaw ? { serviceType: stRaw } : undefined,
+        include: {
+            versions: {
+                select: { versionNo: true, userCount: true, createdAt: true },
+                orderBy: { versionNo: "desc" },
+                take: 1, // ดึงแค่เวอร์ชันล่าสุด
+            },
+        },
+        // ตัด orderBy เดิมทิ้งไป
+    });
+
+    // จัดเรียงฝั่งแอป: serviceType ↑ แล้วตามเวลาของเวอร์ชันล่าสุด ↓
+    files.sort((a, b) => {
+        const byService = (a.serviceType || "").localeCompare(b.serviceType || "");
+        if (byService !== 0) return byService;
+        const at = a.versions?.[0]?.createdAt?.getTime() ?? 0;
+        const bt = b.versions?.[0]?.createdAt?.getTime() ?? 0;
+        return bt - at;
+    });
+
+    const result = files.map((f) => {
+        const v = f.versions?.[0];
+        return {
+            id: f.id,
+            fileName: f.fileName,
+            serviceType: f.serviceType,
+            latestVersion: v?.versionNo ?? 0,
+            userCount: v?.userCount ?? 0,
+            updatedAt: v?.createdAt ?? null,
+        };
+    });
+
+    res.json(result);
 };
